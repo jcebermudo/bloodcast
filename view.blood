@@ -1,0 +1,90 @@
+/// How Bloodcast looks.
+namespace bloodcast
+
+pub const WIDTH: f32 = 680.0
+pub const HEIGHT: f32 = 476.0
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn field_id() -> ui.Id { ui.key("root").child("head").child("query") }
+
+priv fn hint(page: Page) -> str {
+    match page {
+        .Home => "Search apps, commands or do a sum"
+        .Clips => "Search clipboard history"
+        .Snippets => "Search snippets"
+        .Files => "Type a file name"
+    }
+}
+
+priv fn row(s: State, i: u64, mut v: ui.View<Msg>) {
+    let it = s.rows[i]
+    let on = i == s.sel
+    let base = ui.Style { radius: 9.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 } }
+    let st = v.style(if on { base.with_bg(rgb(0x3A1820)) } else { ui.Style { hover_bg: .Some(rgb(0x24151A)), ..base } })
+    let bar = v.style(ui.Style { radius: 2.0, bg: .Some(if on { rgb(0xE8435A) } else { ui.Color.clear() }) })
+    let title = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(rgb(0xF6ECEE)) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0xA58D93)) })
+    v.row_ix(i, ui.Box { h: .Fixed(42.0), gap: 11.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.Pick(i))
+        v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(22.0), style: bar })
+        if it.kind is .App | .File {
+            v.icon("icon", it.icon, ui.Size { w: 26.0, h: 26.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+        } else {
+            v.system_symbol("icon", it.icon, 26.0, 15.0, 1, .Color(rgb(0xE98A97)))
+        }
+        v.text("title", it.title, title)
+        if !it.note.is_empty() && it.kind != .Clip { v.text("note", one_line(it.note), faint) }
+        v.space()
+        v.text("kind", it.kind.label(), faint)
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(0x170E11)), radius: 16.0, border_w: 1.0, border: .Some(rgb(0x43252C)), clip_children: true })
+    let line = v.style(ui.Style { bg: .Some(rgb(0x331D23)) })
+    let faint = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(0xA58D93)) })
+    let warn = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(rgb(0xFF8393)) })
+    let query = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(rgb(if s.query.is_empty() { 0x8A747A } else { 0xF6ECEE })) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(62.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            v.system_symbol("mark", "drop.fill", 24.0, 19.0, 2, .Color(rgb(0xE8435A)))
+            let spec = ui.FieldSpec { h: .Fixed(40.0), font: .Some(ui.Font.sized(19.0, ui.FACE_REGULAR)), style: query }
+            v.field("query", hint(s.page), s.query, spec) { move text => .Type(move text) }
+            v.on_key(.Up, ui.Mods {}, .Move(-1))
+            v.on_key(.Down, ui.Mods {}, .Move(1))
+            v.on_key(.Enter, ui.Mods {}, .Run)
+            v.on_key(.Escape, ui.Mods {}, .Back)
+            if s.query.is_empty() && !(s.page is .Home) { v.on_key(.Backspace, ui.Mods {}, .Back) }
+        }
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: line })
+        v.col("list", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 9.0) }) { mut v =>
+            let end = std.num.min<u64>(s.top + VISIBLE_ROWS, s.rows.len())
+            for i in s.top..end { row(s, i, mut v) }
+            if s.rows.is_empty() {
+                v.text("empty", if s.page is .Files && s.query.is_empty() { "Files in your home folder will show up here" } else { "Nothing found" }, faint)
+            }
+        }
+        v.on_input { move e => match e.kind {
+            .Wheel { dy, .. } => .Send(.Scroll(dy))
+            _ => .Pass
+        } }
+        v.rect("rule2", ui.Box { h: .Fixed(1.0), style: line })
+        v.row("foot", ui.Box { h: .Fixed(36.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            if !s.notice.is_empty() { v.text("notice", s.notice, warn) }
+            else if s.confirm { v.text("notice", "Press Return again to confirm", warn) }
+            else { v.text("notice", if s.page is .Home { "Bloodcast" } else { "esc  Back" }, faint) }
+            v.space()
+            if s.sel < s.rows.len() { v.text("verb", "return  ${s.rows[s.sel].kind.verb()}", faint) }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Back)
+    v.key(.Char('n'), ui.Mods { ctrl: true }, .Move(1))
+    v.key(.Char('p'), ui.Mods { ctrl: true }, .Move(-1))
+    for i in 0..VISIBLE_ROWS { v.key(.Char('1' + i.to_u32()), ui.Mods { cmd: true }, .Pick(s.top + i)) }
+}
+
+pub fn draw_keeper(mut v: ui.View<Msg>) {
+    v.rect("keeper", ui.Box { h: .Fill })
+    v.key(.Hotkey(HOTKEY), ui.Mods {}, .Toggle)
+}

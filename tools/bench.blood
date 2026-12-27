@@ -1,0 +1,18 @@
+/// Times one keystroke (search, sort and rebuild the rows) over 1,000 items.
+namespace bloodcast.bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let apps: Vec<bloodcast.Item> = []
+    for i in 0..1000u64 { apps.push(bloodcast.Item { kind: .App, title: "Sample Application $i", arg: "/A/$i.app" }) }
+    let s = bloodcast.State {}
+    s.load(move apps, .Some(bloodcast.default_config()))
+    let times: Vec<u64> = []
+    for i in 0..300u64 {
+        let q = if i % 3 == 0 { "s" } else if i % 3 == 1 { "sam" } else { "app 42" }
+        let t = std.perf.now_ns()
+        let _ = s.update(.Type(q))
+        times.push(std.perf.now_ns() - t)
+    }
+    times.sort()
+    std.sys.Stdio.write_out("keystroke over 1,000 items: median ${times[150] / 1000} us, p99 ${times[297] / 1000} us\n")?
+}

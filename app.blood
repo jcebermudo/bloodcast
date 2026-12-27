@@ -1,0 +1,227 @@
+/// Bloodcast's state and what each message does to it. Nothing here touches the system: work for
+/// the outside world is queued in `State.todo` for `main` to carry out.
+namespace bloodcast
+
+pub const VISIBLE_ROWS: u64 = 8
+/// How far to scroll, in points, to move the list by one row.
+priv const ROW_STEP: f32 = 44.0
+
+@derive(Eq)
+pub enum Msg {
+    Type { text: str }
+    Move { by: i64 }
+    Pick { row: u64 }
+    Scroll { points: f32 }
+    Run
+    Back
+    Toggle
+    Focus { on: bool }
+    Tick
+}
+
+@derive(Eq)
+pub enum Act {
+    Open { target: str }
+    Copy { text: str }
+    System { name: str }
+    FindFiles { query: str }
+    EditConfig
+    SaveUses
+    Reload
+    CheckClipboard
+    Quit
+}
+
+pub struct State {
+    pub visible: bool = true
+    pub focused: bool = false
+    pub page: Page = .Home
+    pub query: str = ""
+    pub rows: Vec<Item> = []
+    pub sel: u64 = 0
+    pub top: u64 = 0
+    pub confirm: bool = false
+    pub notice: str = ""
+    pub catalog: Vec<Item> = []
+    pub snippets: Vec<Item> = []
+    pub searches: Vec<Entry> = []
+    pub files: Vec<Item> = []
+    pub clips: Vec<str> = []
+    pub uses: Map<str, u64> = Map.new()
+    pub todo: Vec<Act> = []
+    scrolled: f32 = 0.0
+    matcher: fuzzy.Matcher = fuzzy.Matcher.new(.Smart)
+}
+
+/// Rebuilds the catalog from the installed apps and the user's config.
+pub fn State.load(mut s: State, move apps: Vec<Item>, config: Option<Config>) {
+    s.catalog = builtins()
+    for a in move apps { s.catalog.push(move a) }
+    if config is .Some(cfg) {
+        s.snippets = []
+        s.searches = []
+        for l in cfg.links {
+            if l.value.contains("{query}") { s.searches.push(Entry { name: l.name.clone(), value: l.value.clone() }) }
+            else { s.catalog.push(Item { kind: .Link, title: l.name.clone(), icon: "link", arg: l.value.clone() }) }
+        }
+        for t in cfg.snippets {
+            let it = Item { kind: .Snippet, title: t.name.clone(), note: one_line(t.value), icon: "text.quote", arg: t.value.clone() }
+            s.catalog.push(it.clone())
+            s.snippets.push(move it)
+        }
+    } else {
+        s.notice = "config.json has a mistake, so links and snippets were not loaded"
+    }
+    s.refresh()
+}
+
+/// The start of `text` on one line, cut at a character boundary.
+pub fn one_line(text: str) -> str {
+    let start = text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 400))]
+    let flat = start.trim().replace("\n", " ").replace("\t", " ")
+    if flat.len() <= 90 { return flat }
+    let end = flat.floor_char_boundary(90)
+    "${flat[0..end]}…"
+}
+
+priv fn State.show_ranked(mut s: State, items: Vec<Item>) {
+    let order = rank(mut s.matcher, s.query, items, s.uses)
+    for ix in order { s.rows.push(items[ix].clone()) }
+}
+
+/// Recomputes the rows for the current page and query, and selects the first.
+pub fn State.refresh(mut s: State) {
+    s.rows = []
+    s.sel = 0
+    s.top = 0
+    s.confirm = false
+    match s.page {
+        .Home => {
+            if bloodcast.calc.answer(s.query) is .Some(a) {
+                s.rows.push(Item { kind: .Answer, title: a.clone(), note: s.query.trim(), icon: "equal", arg: a.clone() })
+            }
+            let items = std.mem.take(mut s.catalog)
+            s.show_ranked(items)
+            s.catalog = move items
+            let q = s.query.trim()
+            if !q.is_empty() {
+                for e in s.searches {
+                    s.rows.push(Item { kind: .Search, title: e.name.clone(), note: q.clone(), icon: "magnifyingglass", arg: e.value.replace("{query}", encode_query(q)) })
+                }
+            }
+        }
+        .Clips => {
+            let items: Vec<Item> = []
+            // Rows hold a clip's position, not another copy of its text.
+            for i in 0..s.clips.len() { items.push(Item { kind: .Clip, title: one_line(s.clips[i]), icon: "doc.on.clipboard", arg: "$i" }) }
+            s.show_ranked(items)
+        }
+        .Snippets => {
+            let items = s.snippets.clone()
+            s.show_ranked(items)
+        }
+        .Files => s.rows = s.files.clone()
+    }
+}
+
+priv fn State.go(mut s: State, page: Page) {
+    s.page = page
+    s.query = ""
+    s.files = []
+    s.notice = ""
+    s.refresh()
+}
+
+priv fn State.hide(mut s: State) {
+    s.visible = false
+    s.focused = false
+    s.go(.Home)
+}
+
+priv fn State.run_selected(mut s: State) {
+    if s.sel >= s.rows.len() { return }
+    let it = s.rows[s.sel].clone()
+    if it.needs_confirm() && !s.confirm { s.confirm = true; return }
+    if !(it.kind is .Answer | .Search | .Clip) {
+        let key = it.key()
+        let n = s.uses.lookup(key) ?? 0
+        s.uses.insert(move key, n + 1)
+        s.todo.push(.SaveUses)
+    }
+    match it.kind {
+        .App | .File | .Link | .Search => s.todo.push(.Open(it.arg.clone()))
+        .Command => s.todo.push(.System(it.arg.clone()))
+        .Snippet | .Answer => s.todo.push(.Copy(it.arg.clone()))
+        .Clip => {
+            let i = std.num.parse_u64(it.arg) ?? 0
+            if i < s.clips.len() { s.todo.push(.Copy(s.clips[i].clone())) }
+        }
+        .Page => {
+            match it.arg {
+                "clips" => { s.go(.Clips); return }
+                "snippets" => { s.go(.Snippets); return }
+                "files" => { s.go(.Files); return }
+                "config" => s.todo.push(.EditConfig)
+                _ => s.todo.push(.Quit)
+            }
+        }
+    }
+    s.hide()
+}
+
+/// Applies `msg`. Returns whether the search field should take focus.
+pub fn State.update(mut s: State, move msg: Msg) -> bool {
+    match move msg {
+        .Type { text } => {
+            s.query = move text
+            s.notice = ""
+            if s.page is .Files { s.todo.push(.FindFiles(s.query.trim())) } else { s.refresh() }
+        }
+        .Move { by } => {
+            let n = s.rows.len()
+            if n == 0 { return false }
+            s.confirm = false
+            s.sel = if by < 0 { if s.sel == 0 { n - 1 } else { s.sel - 1 } } else { (s.sel + 1) % n }
+            if s.sel < s.top { s.top = s.sel }
+            if s.sel >= s.top + VISIBLE_ROWS { s.top = s.sel + 1 - VISIBLE_ROWS }
+        }
+        .Pick { row } => {
+            if row >= s.rows.len() { return false }
+            if s.sel != row { s.confirm = false }
+            s.sel = row
+            s.run_selected()
+            return s.visible
+        }
+        .Scroll { points } => {
+            s.scrolled += points
+            let most = if s.rows.len() > VISIBLE_ROWS { s.rows.len() - VISIBLE_ROWS } else { 0 }
+            while s.scrolled >= ROW_STEP { s.scrolled -= ROW_STEP; if s.top < most { s.top += 1 } }
+            while s.scrolled <= -ROW_STEP { s.scrolled += ROW_STEP; if s.top > 0 { s.top -= 1 } }
+            let sel = std.num.clamp<u64>(s.sel, s.top, s.top + VISIBLE_ROWS - 1)
+            if sel != s.sel && sel < s.rows.len() { s.sel = sel; s.confirm = false }
+        }
+        .Run => { s.run_selected(); return s.visible }
+        .Back => {
+            if s.confirm { s.confirm = false }
+            else if !s.query.is_empty() { s.query = ""; s.files = []; s.refresh() }
+            else if !(s.page is .Home) { s.go(.Home) }
+            else { s.hide() }
+            return s.visible
+        }
+        .Toggle => {
+            if s.visible { s.hide() } else {
+                s.visible = true
+                s.todo.push(.Reload)
+                return true
+            }
+        }
+        .Focus { on } => {
+            let lost = s.focused && !on
+            s.focused = on
+            if lost && s.visible { s.hide() }
+            return on
+        }
+        .Tick => s.todo.push(.CheckClipboard)
+    }
+    false
+}

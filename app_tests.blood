@@ -1,0 +1,89 @@
+namespace bloodcast
+
+priv fn sample() -> State {
+    let s = State {}
+    s.load([Item { kind: .App, title: "Safari", arg: "/A/Safari.app" }, Item { kind: .App, title: "Notes", arg: "/A/Notes.app" }], .Some(default_config()))
+    s
+}
+priv fn typed(mut s: State, q: str) { let _ = s.update(.Type(q.clone())) }
+
+test "typing then Return opens the app, counts it and hides" {
+    let s = sample()
+    typed(mut s, "saf")
+    assert s.rows[0].title == "Safari"
+    let _ = s.update(.Run)
+    assert s.todo.contains(Act.Open("/A/Safari.app")) && s.todo.contains(Act.SaveUses)
+    assert !s.visible && s.query == "" && s.rows[0].title == "Safari"
+}
+test "a sum is answered first and web searches come last" {
+    let s = sample()
+    typed(mut s, "6*7")
+    assert s.rows[0].title == "42" && s.rows[0].kind is .Answer
+    typed(mut s, "blood type")
+    let last = s.rows[s.rows.len() - 1].clone()
+    assert last.kind is .Search && last.arg.ends_with("search=blood%20type")
+}
+test "risky commands need a second Return and moving cancels" {
+    let s = sample()
+    typed(mut s, "empty trash")
+    let _ = s.update(.Run)
+    assert s.confirm && s.visible && s.todo.is_empty()
+    let _ = s.update(.Move(1))
+    let _ = s.update(.Move(-1))
+    assert !s.confirm
+    let _ = s.update(.Run)
+    let _ = s.update(.Run)
+    assert s.todo.contains(Act.System("trash")) && !s.visible
+}
+test "Escape clears, then goes home, then hides" {
+    let s = sample()
+    typed(mut s, "clipboard")
+    let _ = s.update(.Run)
+    assert s.page is .Clips && s.visible
+    typed(mut s, "x")
+    let _ = s.update(.Back)
+    assert s.query == "" && s.page is .Clips
+    let _ = s.update(.Back)
+    assert s.page is .Home && s.visible
+    let _ = s.update(.Back)
+    assert !s.visible
+}
+test "selection wraps and the window of rows follows it" {
+    let s = sample()
+    let _ = s.update(.Move(-1))
+    assert s.sel == s.rows.len() - 1 && s.top + VISIBLE_ROWS == s.rows.len()
+    let _ = s.update(.Move(1))
+    assert s.sel == 0 && s.top == 0
+}
+test "losing focus hides, and the hotkey brings it back" {
+    let s = sample()
+    let _ = s.update(.Focus(true))
+    let _ = s.update(.Focus(false))
+    assert !s.visible
+    assert s.update(.Toggle) && s.visible
+    let _ = s.update(.Focus(false))
+    assert s.visible
+}
+test "a broken config keeps apps and says so" {
+    let s = State {}
+    s.load([Item { kind: .App, title: "Notes", arg: "/n" }], .None)
+    assert !s.notice.is_empty() && s.rows.len() > 1
+}
+test "scrolling stays in range and keeps the selection on screen" {
+    let s = sample()
+    let _ = s.update(.Scroll(100.0))
+    assert s.top == 2 && s.sel == 2
+    let _ = s.update(.Scroll(9000.0))
+    assert s.top + VISIBLE_ROWS == s.rows.len()
+    let _ = s.update(.Scroll(-9000.0))
+    assert s.top == 0 && s.sel < VISIBLE_ROWS
+}
+test "running a filtered clip copies that clip's full text" {
+    let s = sample()
+    s.clips = ["first", "second\nline two", "third"]
+    typed(mut s, "clipboard")
+    let _ = s.update(.Run)
+    typed(mut s, "second")
+    let _ = s.update(.Run)
+    assert s.todo.contains(Act.Copy("second\nline two"))
+}

@@ -1,0 +1,6 @@
+/// Runs the real app, showing and hiding the panel every 4 seconds, to measure memory.
+namespace bloodcast.cycle
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    provide { ui.WindowHost, bloodcast.Pasteboard, objc.Runtime, objc.DarwinAutoreleasePool } { bloodcast.launch(4000) }
+}

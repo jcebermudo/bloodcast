@@ -1,0 +1,23 @@
+namespace bloodcast.calc
+
+priv fn is(q: str, want: str) -> bool { (answer(q) ?? "none") == want }
+
+test "arithmetic follows precedence" {
+    assert is("1 + 2 * 3", "7")
+    assert is("(1 + 2) * 3", "9")
+    assert is("2^3^2", "512")
+    assert is("-2^2", "-4")
+    assert is("10 % 4", "2")
+    assert is("0.1 + 0.2", "0.3")
+    assert is("1,200 / 4", "300")
+    assert is("sqrt(16) + abs(-2)", "6")
+}
+test "units convert" {
+    assert is("10 km to mi", "6.213712 mi")
+    assert is("100 c to f", "212 f")
+    assert is("2 gb in mb", "2000 mb")
+    assert is("12 in to cm", "30.48 cm")
+}
+test "ordinary words and broken input are not calculations" {
+    for q in ["", "safari", "42", "1 +", "1 / 0", "5 km to kg", "(1", "e mail"] { assert answer(q) is .None }
+}

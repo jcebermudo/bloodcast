@@ -1,0 +1,176 @@
+/// Inline calculator: arithmetic, a few functions and unit conversion.
+namespace bloodcast.calc
+
+@derive(Copy) pub struct Bad {}
+
+priv struct Parser { src: str, pos: u64 = 0, depth: u64 = 0 }
+
+priv fn Parser.peek(p: Parser) -> u8 { if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0 } }
+
+priv fn Parser.skip(mut p: Parser) { while p.peek() == ' ' { p.pos += 1 } }
+
+priv fn Parser.eat(mut p: Parser, c: u8) -> bool {
+    p.skip()
+    if p.peek() == c { p.pos += 1; true } else { false }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_alpha(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+priv fn Parser.number(mut p: Parser) -> f64 fails { Bad } {
+    let text = ""
+    while is_digit(p.peek()) || p.peek() == '.' || p.peek() == ',' {
+        if p.peek() != ',' { text.push(p.src[p.pos..p.pos + 1]) }
+        p.pos += 1
+    }
+    std.num.parse_f64(text) catch { _ => fail Bad {} }
+}
+
+priv fn Parser.word(mut p: Parser) -> str {
+    p.skip()
+    let from = p.pos
+    while is_alpha(p.peek()) { p.pos += 1 }
+    p.src[from..p.pos].clone()
+}
+
+priv fn Parser.atom(mut p: Parser) -> f64 fails { Bad } {
+    p.skip()
+    if p.depth > 64 { fail Bad {} }
+    p.depth += 1
+    defer p.depth -= 1
+    let c = p.peek()
+    if p.eat('(') {
+        let v = p.sum()?
+        if !p.eat(')') { fail Bad {} }
+        return v
+    }
+    if is_digit(c) || c == '.' { return p.number()? }
+    let name = p.word()
+    if name == "pi" { return 3.141592653589793 }
+    if name == "e" { return 2.718281828459045 }
+    if name.is_empty() || !p.eat('(') { fail Bad {} }
+    let x = p.sum()?
+    if !p.eat(')') { fail Bad {} }
+    if name == "sqrt" { return std.f64.sqrt(x) }
+    if name == "abs" { return if x < 0.0 { -x } else { x } }
+    if name == "round" { return std.f64.round(x) }
+    if name == "floor" { return std.f64.floor(x) }
+    if name == "ceil" { return std.f64.ceil(x) }
+    fail Bad {}
+}
+
+/// A power binds tighter than a leading minus, and groups to the right.
+priv fn Parser.unary(mut p: Parser) -> f64 fails { Bad } {
+    if p.depth > 64 { fail Bad {} }
+    p.depth += 1
+    defer p.depth -= 1
+    if p.eat('-') { return -(p.unary()?) }
+    let base = p.atom()?
+    if p.eat('^') { std.f64.pow(base, p.unary()?) } else { base }
+}
+
+priv fn Parser.product(mut p: Parser) -> f64 fails { Bad } {
+    let v = p.unary()?
+    loop {
+        if p.eat('*') { v = v * p.unary()? }
+        else if p.eat('/') { v = v / p.unary()? }
+        else if p.eat('%') { let d = p.unary()?; v = v - d * std.f64.floor(v / d) }
+        else { break }
+    }
+    v
+}
+
+priv fn Parser.sum(mut p: Parser) -> f64 fails { Bad } {
+    let v = p.product()?
+    loop {
+        if p.eat('+') { v = v + p.product()? }
+        else if p.eat('-') { v = v - p.product()? }
+        else { break }
+    }
+    v
+}
+
+@derive(Copy, Eq) priv enum Dim { Length, Mass, Data, Time }
+@derive(Copy) priv struct Unit { dim: Dim, scale: f64 }
+
+priv fn unit(name: str) -> Option<Unit> {
+    let (dim, scale): (Dim, f64) = match name {
+        "mm" => (.Length, 0.001)
+        "cm" => (.Length, 0.01)
+        "m" => (.Length, 1.0)
+        "km" => (.Length, 1000.0)
+        "in" => (.Length, 0.0254)
+        "ft" => (.Length, 0.3048)
+        "yd" => (.Length, 0.9144)
+        "mi" => (.Length, 1609.344)
+        "g" => (.Mass, 1.0)
+        "kg" => (.Mass, 1000.0)
+        "oz" => (.Mass, 28.349523125)
+        "lb" => (.Mass, 453.59237)
+        "b" => (.Data, 1.0)
+        "kb" => (.Data, 1000.0)
+        "mb" => (.Data, 1000000.0)
+        "gb" => (.Data, 1000000000.0)
+        "tb" => (.Data, 1000000000000.0)
+        "s" => (.Time, 1.0)
+        "min" => (.Time, 60.0)
+        "h" => (.Time, 3600.0)
+        "day" => (.Time, 86400.0)
+        _ => return .None
+    }
+    .Some(Unit { dim, scale })
+}
+
+priv fn convert(v: f64, from: str, to: str) -> f64 fails { Bad } {
+    if from == "c" && to == "f" { return v * 1.8 + 32.0 }
+    if from == "f" && to == "c" { return (v - 32.0) / 1.8 }
+    let .Some(a) = unit(from) else { fail Bad {} }
+    let .Some(b) = unit(to) else { fail Bad {} }
+    if a.dim != b.dim { fail Bad {} }
+    v * a.scale / b.scale
+}
+
+/// At most six decimals, with trailing zeros removed.
+pub fn format(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    if a >= 1000000000000.0 { return "$v" }
+    let scaled = std.f64.round(a * 1000000.0).to_u64()
+    let whole = scaled / 1000000
+    let frac = scaled % 1000000
+    let out = if neg && scaled > 0 { "-$whole" } else { "$whole" }
+    if frac == 0 { return out }
+    let digits = "${frac + 1000000}"
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    out.push(".")
+    out.push(digits[1..end])
+    out
+}
+
+/// The answer to `query`, or `.None` when it is not a calculation. A bare number is not one.
+pub fn answer(query: str) -> Option<str> {
+    let src = std.text.ascii_lower_str(query.trim())
+    if src.is_empty() || src.len() > 200 { return .None }
+    let p = Parser { src: src.clone() }
+    let result = try {
+        let v = p.sum()?
+        let from = p.word()
+        let unit_out = ""
+        if !from.is_empty() {
+            let link = p.word()
+            if link != "to" && link != "in" { fail Bad {} }
+            unit_out = p.word()
+            v = convert(v, from, unit_out)?
+        }
+        p.skip()
+        if p.pos != src.len() || !std.f64.is_finite(v) { fail Bad {} }
+        let text = format(v)
+        if !unit_out.is_empty() { text.push(" "); text.push(unit_out) }
+        text
+    } catch { Bad {} => return .None }
+    let plain = true
+    for i in 0..src.len() { if !is_digit(src.byte(i)) && src.byte(i) != '.' && src.byte(i) != ',' { plain = false } }
+    if plain { return .None }
+    .Some(result)
+}

@@ -1,0 +1,117 @@
+/// What Bloodcast can find: every result is one `Item`, whatever it came from.
+namespace bloodcast
+
+@derive(Copy, Eq, Show)
+pub enum Kind { App, Command, Link, Snippet, Clip, File, Answer, Search, Page }
+
+@derive(Copy, Eq, Show)
+pub enum Page { Home, Clips, Snippets, Files }
+
+/// `arg` is what running the item acts on: a path, a URL, some text or a command name.
+@derive(Eq)
+pub struct Item {
+    pub kind: Kind
+    pub title: str
+    pub note: str = ""
+    pub icon: str = ""
+    pub arg: str = ""
+}
+
+/// The name an item's use count is stored under.
+pub fn Item.key(it: Item) -> str { "${it.kind.label()}:${it.arg}" }
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .App => "App"
+        .Command => "System"
+        .Link => "Link"
+        .Snippet => "Snippet"
+        .Clip => "Clip"
+        .File => "File"
+        .Answer => "Answer"
+        .Search => "Web"
+        .Page => "Bloodcast"
+    }
+}
+
+/// What Return does to an item of this kind.
+pub fn Kind.verb(k: Kind) -> str {
+    match k {
+        .App | .File | .Link | .Page => "Open"
+        .Command => "Run"
+        .Snippet | .Clip | .Answer => "Copy"
+        .Search => "Search"
+    }
+}
+
+priv fn command(title: str, icon: str, arg: str) -> Item {
+    Item { kind: .Command, title: title.clone(), icon: icon.clone(), arg: arg.clone() }
+}
+
+/// Built-in entries that need no scanning.
+pub fn builtins() -> Vec<Item> {
+    [
+        Item { kind: .Page, title: "Clipboard History", icon: "doc.on.clipboard", arg: "clips" },
+        Item { kind: .Page, title: "Snippets", icon: "text.quote", arg: "snippets" },
+        Item { kind: .Page, title: "Find Files", icon: "folder", arg: "files" },
+        Item { kind: .Page, title: "Edit Links and Snippets", icon: "slider.horizontal.3", arg: "config" },
+        Item { kind: .Page, title: "Quit Bloodcast", icon: "power", arg: "quit" },
+        command("Lock Screen", "lock", "lock"),
+        command("Sleep", "moon", "sleep"),
+        command("Sleep Displays", "display", "displaysleep"),
+        command("Start Screen Saver", "sparkles", "screensaver"),
+        command("Toggle Dark Mode", "circle.lefthalf.filled", "darkmode"),
+        command("Toggle Mute", "speaker.slash", "mute"),
+        command("Empty Trash", "trash", "trash"),
+        command("Restart", "arrow.clockwise", "restart"),
+        command("Shut Down", "power", "shutdown"),
+    ]
+}
+
+/// Commands that lose work or data ask for a second Return.
+pub fn Item.needs_confirm(it: Item) -> bool {
+    it.kind is .Command && (it.arg == "trash" || it.arg == "restart" || it.arg == "shutdown")
+}
+
+/// The `.app` bundles directly inside `dir`.
+priv fn scan_dir(dir: str, mut out: Vec<Item>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with(".") || !e.name.ends_with(".app") { continue }
+        let path = std.path.join(dir, e.name)
+        out.push(Item { kind: .App, title: e.name[0..e.name.len() - 4].clone(), icon: path.clone(), arg: move path })
+    }
+}
+
+pub fn scan_apps(home: str) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = []
+    scan_dir("/Applications", mut out)
+    scan_dir("/Applications/Utilities", mut out)
+    scan_dir("/System/Applications", mut out)
+    scan_dir("/System/Applications/Utilities", mut out)
+    scan_dir("/System/Library/CoreServices/Applications", mut out)
+    scan_dir(std.path.join(home, "Applications"), mut out)
+    let finder = "/System/Library/CoreServices/Finder.app"
+    if std.sys.Fs.exists(finder) catch { std.sys.IoError { .. } => false } {
+        out.push(Item { kind: .App, title: "Finder", icon: finder.clone(), arg: finder.clone() })
+    }
+    out
+}
+
+/// `text` as a URL query component.
+pub fn encode_query(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push(text[i..i + 1]) } else {
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+        }
+    }
+    out
+}

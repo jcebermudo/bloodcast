@@ -1,0 +1,32 @@
+/// Orders items by how well they match and how often they are used.
+namespace bloodcast
+
+pub const MAX_RESULTS: u64 = 50
+
+@derive(Copy) priv struct Hit { ix: u64, score: i64 }
+
+/// Up to `MAX_RESULTS` indexes into `items`, best first. With no query, the most used come first.
+pub fn rank(mut m: fuzzy.Matcher, query: str, items: Vec<Item>, uses: Map<str, u64>) -> Vec<u64> {
+    let q = query.trim()
+    let hits: Vec<Hit> = []
+    for i in 0..items.len() {
+        let used = (uses.lookup(items[i].key()) ?? 0).to_i64()
+        let bonus = std.num.min<i64>(used, 20) * 2
+        if q.is_empty() {
+            hits.push(Hit { ix: i, score: used })
+        } else if m.score_only(std.bytes.of_str(q), std.bytes.of_str(items[i].title)) is .Some(s) {
+            hits.push(Hit { ix: i, score: s + bonus })
+        }
+    }
+    hits.sort_by { a, b =>
+        if a.score != b.score { b.score.cmp(a.score) }
+        else if !q.is_empty() && items[a.ix].title.len() != items[b.ix].title.len() { items[a.ix].title.len().cmp(items[b.ix].title.len()) }
+        else { a.ix.cmp(b.ix) }
+    }
+    let out: Vec<u64> = []
+    for h in hits {
+        if out.len() == MAX_RESULTS { break }
+        out.push(h.ix)
+    }
+    out
+}

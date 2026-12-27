@@ -1,0 +1,58 @@
+namespace bloodcast
+
+priv fn app(t: str) -> Item { Item { kind: .App, title: t.clone(), arg: "/A/$t.app" } }
+
+test "initials and prefixes find apps" {
+    let items: Vec<Item> = [app("Notes"), app("System Settings"), app("Safari"), app("Screen Sharing")]
+    let m = fuzzy.Matcher.new(.Smart)
+    let none: Map<str, u64> = Map.new()
+    assert items[rank(mut m, "saf", items, none)[0]].title == "Safari"
+    assert items[rank(mut m, "syse", items, none)[0]].title == "System Settings"
+    assert rank(mut m, "zzz", items, none).is_empty()
+    assert rank(mut m, "", items, none).len() == 4
+}
+test "use breaks near ties" {
+    let items: Vec<Item> = [app("Screen A"), app("Screen B")]
+    let m = fuzzy.Matcher.new(.Smart)
+    let uses: Map<str, u64> = Map.new()
+    uses.insert(items[1].key(), 3)
+    assert rank(mut m, "scr", items, uses)[0] == 1
+    assert rank(mut m, "", items, uses)[0] == 1
+}
+test "clips are unique, newest first and bounded" {
+    let clips: Vec<str> = []
+    assert remember_clip(mut clips, "a") && remember_clip(mut clips, "b") && remember_clip(mut clips, "a")
+    assert clips.len() == 2 && clips[0] == "a"
+    assert !remember_clip(mut clips, "a") && !remember_clip(mut clips, "  ")
+    for i in 0..150u64 { let _ = remember_clip(mut clips, "n$i") }
+    assert clips.len() == MAX_CLIPS && clips[0] == "n149"
+}
+test "config and usage survive a round trip" {
+    provide { std.sys.MemFs } {
+        assert load_config("/d") is .Some(_)
+        let again = load_config("/d")
+        assert again is .Some(c) && c.links.len() == 3 && c.snippets.len() == 1
+        let uses: Map<str, u64> = Map.new()
+        uses.insert("App:/x", 4)
+        save_uses("/d", uses)?
+        assert load_uses("/d").lookup("App:/x") == .Some(4)
+        std.sys.write_text("/d/config.json", "{ broken")?
+        assert load_config("/d") is .None
+        assert std.sys.Fs.read_text("/d/config.json")? == "{ broken"
+    }
+}
+test "queries are encoded and risky commands confirm" {
+    assert encode_query("a b&ü") == "a%20b%26%C3%BC"
+    let risky: u64 = 0
+    for it in builtins() { if it.needs_confirm() { risky += 1 } }
+    assert risky == 3
+}
+test "large clips stay within the total size limit" {
+    let clips: Vec<str> = []
+    let big = ""
+    for _ in 0..6000u64 { big.push("0123456789") }
+    for i in 0..40u64 { let _ = remember_clip(mut clips, "$i$big") }
+    let total: u64 = 0
+    for c in clips { total += c.len() }
+    assert total <= MAX_CLIPS_BYTES && clips.len() > 10 && clips[0].starts_with("39")
+}

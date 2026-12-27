@@ -1,0 +1,17 @@
+/// Bloodcast: a keyboard launcher for macOS.
+Package {
+    name: "bloodcast"
+    version: "0.1.0"
+    entry: "bloodcast.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["NSPasteboard", "generalPasteboard", "changeCount", "types", "containsObject:", "NSString", "stringWithUTF8String:"]
+        macos: Link { frameworks: ["AppKit"] }
+    }
+}

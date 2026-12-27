@@ -1,0 +1,20 @@
+/// Draws one page of Bloodcast and quits, for checking its look without opening a window:
+/// `preview PAGE QUERY --headless-render out.png --frames 20`
+namespace bloodcast.preview
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    let s = bloodcast.State {}
+    s.clips = ["https://blood-lang.org", "Meeting moved to 3pm\nBring the notes", "ssh build@10.0.0.4"]
+    s.load(bloodcast.scan_apps(std.sys.Env.var("HOME") ?? ""), .Some(bloodcast.default_config()))
+    if args.len() > 1 && args[0] != "--headless-render" {
+        if args[0] == "clips" { s.page = .Clips }
+        if args[0] == "files" { s.page = .Files }
+        let _ = s.update(.Type(args[1].clone()))
+    }
+    provide { ui.WindowHost } {
+        ui.app.run("Preview", bloodcast.WIDTH, bloodcast.HEIGHT, move s, { st, mut v =>
+            bloodcast.draw(st, mut v)
+        }, { mut _st, move _m, mut _c => {} })
+    }
+}

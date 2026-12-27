@@ -1,0 +1,64 @@
+/// The macOS side: opening things, system commands, file search and the pasteboard.
+namespace bloodcast
+
+/// Just enough of `NSPasteboard` to notice a change and see what kind of thing was copied.
+pub extern service Pasteboard {
+    @objc_class("NSPasteboard") fn cls() -> objc.ObjcClass
+    @objc_class("NSString") fn string_cls() -> objc.ObjcClass
+    @objc("generalPasteboard") fn general(cls: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+    @objc("changeCount") fn change_count(b: objc.Id<objc.AnyObj>) -> i64
+    @objc("types") fn types(b: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj>
+    @objc("containsObject:") fn contains(list: objc.Id<objc.AnyObj>, x: objc.Id<objc.AnyObj>) -> bool
+    @objc("stringWithUTF8String:") fn string(cls: objc.ObjcClass, s: std.ffi.CStr) -> objc.Id<objc.AnyObj>
+}
+
+/// A number that changes whenever something is copied. Reads none of the contents.
+pub fn pasteboard_count() -> i64 needs { Pasteboard, objc.AutoreleasePool } {
+    objc.with_autorelease_pool() {
+        let b = Pasteboard.general(Pasteboard.cls())
+        let n = Pasteboard.change_count(b)
+        objc.end_autoreleased(move b)
+        n
+    }
+}
+
+/// Whether the app that copied asked clipboard managers not to keep it, as password managers do.
+pub fn pasteboard_is_private() -> bool needs { Pasteboard, objc.AutoreleasePool } {
+    objc.with_autorelease_pool() {
+        let b = Pasteboard.general(Pasteboard.cls())
+        let list = Pasteboard.types(b)
+        let hidden = Pasteboard.string(Pasteboard.string_cls(), c"org.nspasteboard.ConcealedType")
+        let brief = Pasteboard.string(Pasteboard.string_cls(), c"org.nspasteboard.TransientType")
+        let found = Pasteboard.contains(list, hidden) || Pasteboard.contains(list, brief)
+        objc.end_autoreleased(move brief)
+        objc.end_autoreleased(move hidden)
+        objc.end_autoreleased(move list)
+        objc.end_autoreleased(move b)
+        found
+    }
+}
+
+/// Runs a short helper and waits for it. Returns false when it could not run or failed.
+pub fn run(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 5_000_000_000
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+}
+
+priv fn script(line: str) -> bool needs { std.sys.Process } { run("/usr/bin/osascript", ["-e", line.clone()]) }
+
+pub fn system(name: str) -> bool needs { std.sys.Process } {
+    match name {
+        "lock" => script("tell application \"System Events\" to keystroke \"q\" using {control down, command down}")
+        "sleep" => run("/usr/bin/pmset", ["sleepnow"])
+        "displaysleep" => run("/usr/bin/pmset", ["displaysleepnow"])
+        "screensaver" => run("/usr/bin/open", ["-a", "ScreenSaverEngine"])
+        "darkmode" => script("tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode")
+        "mute" => script("set volume output muted not (output muted of (get volume settings))")
+        "trash" => script("tell application \"Finder\" to empty trash")
+        "restart" => script("tell application \"System Events\" to restart")
+        "shutdown" => script("tell application \"System Events\" to shut down")
+        _ => false
+    }
+}

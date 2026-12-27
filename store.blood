@@ -1,0 +1,73 @@
+/// What Bloodcast remembers, in `~/Library/Application Support/Bloodcast`.
+namespace bloodcast
+
+pub const MAX_CLIPS: u64 = 100
+pub const MAX_CLIP_BYTES: u64 = 65_536
+/// All clips together stay under this.
+pub const MAX_CLIPS_BYTES: u64 = 1_048_576
+
+@derive(std.Json) pub struct Entry { pub name: str, pub value: str }
+@derive(std.Json) pub struct Config { pub links: Vec<Entry>, pub snippets: Vec<Entry> }
+@derive(std.Json) pub struct Use { pub key: str, pub count: u64 }
+@derive(std.Json) pub struct Usage { pub uses: Vec<Use> }
+
+pub fn default_config() -> Config {
+    Config {
+        links: [
+            Entry { name: "GitHub", value: "https://github.com" },
+            Entry { name: "Search the Web", value: "https://duckduckgo.com/?q={query}" },
+            Entry { name: "Search Wikipedia", value: "https://en.wikipedia.org/w/index.php?search={query}" },
+        ]
+        snippets: [Entry { name: "Shrug", value: "¯\\_(ツ)_/¯" }]
+    }
+}
+
+pub fn data_dir(home: str) -> str { std.path.join(home, "Library/Application Support/Bloodcast") }
+
+/// The user's links and snippets, writing a starter file the first time. A file that does not
+/// parse is left alone and reported as `.None`.
+pub fn load_config(dir: str) -> Option<Config> needs { std.sys.Fs } {
+    let path = std.path.join(dir, "config.json")
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }) {
+        let cfg = default_config()
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(path, std.json.format_pretty(std.json.encode(cfg))?)?
+        } catch { std.sys.IoError { .. } => {}, std.json.Bad { .. } => {} }
+        return .Some(move cfg)
+    }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    .Some(std.json.decode<Config>(text) catch { std.json.Bad { .. } => return .None })
+}
+
+pub fn load_uses(dir: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new()
+    let text = std.sys.Fs.read_text(std.path.join(dir, "usage.json")) catch { std.sys.IoError { .. } => return out, std.Malformed { .. } => return out }
+    let saved = std.json.decode<Usage>(text) catch { std.json.Bad { .. } => return out }
+    for u in saved.uses { out.insert(u.key.clone(), u.count) }
+    out
+}
+
+pub fn save_uses(dir: str, uses: Map<str, u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list: Vec<Use> = []
+    for k in uses.keys_view() { list.push(Use { key: k.clone(), count: uses.lookup(k) ?? 0 }) }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(std.path.join(dir, "usage.json"), std.bytes.of_str(std.json.encode(Usage { uses: move list })))?
+}
+
+/// Puts `text` first, dropping an older copy of it and anything past the limit.
+/// Clips live only in memory, since a clipboard can hold secrets.
+pub fn remember_clip(mut clips: Vec<str>, text: str) -> bool {
+    if text.trim().is_empty() || text.len() > MAX_CLIP_BYTES { return false }
+    if clips.len() > 0 && clips[0] == text { return false }
+    let next: Vec<str> = [text.clone()]
+    let total = text.len()
+    for c in move std.mem.take(mut clips) {
+        if c == text { continue }
+        total += c.len()
+        if next.len() == MAX_CLIPS || total > MAX_CLIPS_BYTES { break }
+        next.push(move c)
+    }
+    clips = move next
+    true
+}

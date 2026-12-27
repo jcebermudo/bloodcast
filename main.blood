@@ -1,0 +1,174 @@
+/// Bloodcast's window, timers and side effects.
+namespace bloodcast
+
+pub const HOTKEY: u32 = 1
+priv const KEY_SPACE: u32 = 49
+priv const MAX_FILES: u64 = 40
+
+/// Finds files by name with Spotlight, a little at a time so typing never waits.
+priv struct Finder { child: Option<std.sys.IoChild> = .None, out: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Replaces the running search, ending the old one if there is one.
+priv fn Finder.put(mut f: Finder, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move std.mem.replace(mut f.child, move next) {
+        .Some(old) => std.sys.IoChild.abort(move old)
+        .None => {}
+    }
+}
+
+priv fn Finder.stop(mut f: Finder) needs { std.sys.Process } {
+    f.put(.None)
+    f.out.clear()
+}
+
+priv fn Finder.start(mut f: Finder, home: str, query: str) needs { std.sys.Process } {
+    f.stop()
+    if query.len() < 2 { return }
+    let cmd = std.sys.command("/usr/bin/mdfind")
+    cmd.args = ["-onlyin", home.clone(), "-name", query.clone()]
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .Null
+    let c = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return }
+    f.put(.Some(move c))
+}
+
+priv fn Finder.close(move f: Finder) needs { std.sys.Process } {
+    let Finder { child, out } = move f
+    let _ = out
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c)
+        .None => {}
+    }
+}
+
+/// Reads what has arrived. Returns true when the search has finished.
+priv fn Finder.poll(mut f: Finder) -> bool needs { std.sys.Process } {
+    match move std.mem.replace(mut f.child, .None) {
+        .Some(c) => {
+            let n = c.read_stdout_within(mut f.out, 0) catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { 1 } else { 0 } }
+            f.put(.Some(move c))
+            n == 0 || f.out.len() > 65_536
+        }
+        .None => false
+    }
+}
+
+priv fn file_items(text: str, home: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for line in text.lines() {
+        if out.len() == MAX_FILES { break }
+        if !line.starts_with("/") || line.contains("/Library/") { continue }
+        let parent = std.path.parent(line) catch { NotFound { .. } => "/" }
+        let note = if parent.starts_with(home) { "~${parent[home.len()..parent.len()]}" } else { parent.clone() }
+        let from = if parent == "/" { 1 } else { parent.len() + 1 }
+        out.push(Item { kind: .File, title: line[from..line.len()].clone(), note: move note, icon: line.clone(), arg: line.clone() })
+    }
+    out
+}
+
+/// Prints when the panel appears, goes or gains the keyboard, and how long the loop took over it.
+priv fn report(mut was: (bool, bool), now: (bool, bool), mut turn_ns: u64) needs { std.sys.Stdio } {
+    let t = std.perf.now_ns()
+    if was.0 != now.0 || was.1 != now.1 { std.sys.Stdio.eprintln("visible=${now.0} focused=${now.1} after ${(t - turn_ns) / 1000} us") }
+    was = now
+    turn_ns = t
+}
+
+/// `Panel` exists only while it is on screen, so its graphics memory is freed when it hides.
+/// `Keeper` is a tiny window that is never shown: it holds the hotkey and the clipboard.
+@derive(Copy, Eq) pub enum Win { Keeper, Panel }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    provide { ui.WindowHost, Pasteboard, objc.Runtime, objc.DarwinAutoreleasePool } { launch(0) }
+}
+
+/// Runs Bloodcast. A non-zero `cycle_ms` also toggles the panel that often, to measure it.
+pub fn launch(cycle_ms: i64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, ui.WindowHost, Pasteboard, objc.AutoreleasePool } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { std.sys.Stdio.eprintln("bloodcast: HOME is not set"); return 1 }
+    let dir = data_dir(home)
+    let s = State { uses: load_uses(dir) }
+    s.load(scan_apps(home), load_config(dir))
+    let finder = Finder {}
+    defer Finder.close(move finder)
+    let ready = false
+    let seen = pasteboard_count()
+    let was = (false, false)
+    let turn_ns = std.perf.now_ns()
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    while r.next(mut s, { st, mut sh =>
+        sh.window_with(Win.Keeper, "Bloodcast", ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.app.Size { w: 16.0, h: 16.0 }, focus: .NoKey, visible: false }
+            capacity: 8
+        })
+        if st.visible {
+            sh.window_with(Win.Panel, "Bloodcast", ui.app.WindowSpec {
+                kind: .FloatingPanel { size: ui.app.Size { w: WIDTH, h: HEIGHT }, close: .Ask }
+                capacity: 128
+            })
+            sh.on_change { info => .Focus(info.focused) }
+        }
+        if cycle_ms > 0 { sh.every("cycle", std.time.millis(cycle_ms), .Toggle) }
+        sh.every("tick", std.time.millis(if st.page is .Files && st.visible { 40 } else { 800 }), .Tick)
+    }, { id, st, mut v => if id == Win.Panel { draw(st, mut v) } else { draw_keeper(mut v) } }, { mut st, move msg, mut cmds =>
+        if st.update(move msg) { cmds.focus(field_id()) }
+    }) {
+        if cycle_ms > 0 { report(mut was, (s.visible, s.focused), mut turn_ns) }
+        if !ready {
+            ready = true
+            let ok = false
+            let open = r.with_window(Win.Keeper) { mut w =>
+                let _ = w.set_dock_icon_visible(false)
+                ok = w.register_hotkey(HOTKEY, KEY_SPACE, ui.Mods { opt: true })
+            }
+            if !open { std.sys.Stdio.eprintln("bloodcast: could not open its window"); return 2 }
+            if !ok {
+                s.notice = "Option+Space is taken by another app"
+                std.sys.Stdio.eprintln("bloodcast: Option+Space is taken by another app")
+                r.invalidate_all()
+            }
+        }
+        let acts = std.mem.take(mut s.todo)
+        for act in acts {
+            match act {
+                .Open { target } => if !run("/usr/bin/open", [target.clone()]) { std.sys.Stdio.eprintln("bloodcast: could not open $target") }
+                .Copy { text } => { let _ = r.with_window(Win.Keeper) { mut w => let _ = w.clipboard_write(text) } }
+                .System { name } => if !system(name) {
+                    s.visible = true
+                    s.notice = "That did not work. Check Automation and Accessibility in System Settings"
+                    r.invalidate_all()
+                }
+                .FindFiles { query } => {
+                    finder.start(home, query)
+                    if query.len() < 2 { s.files = []; s.refresh(); r.invalidate_all() }
+                }
+                .EditConfig => { let _ = run("/usr/bin/open", ["-t", std.path.join(dir, "config.json")]) }
+                .SaveUses => save_uses(dir, s.uses) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodcast: could not save usage") }
+                .Reload => { s.load(scan_apps(home), load_config(dir)); r.invalidate_all() }
+                .CheckClipboard => {
+                    let now = pasteboard_count()
+                    if now != seen {
+                        seen = now
+                        if !pasteboard_is_private() {
+                            let text: Option<str> = .None
+                            let _ = r.with_window(Win.Keeper) { mut w => text = w.clipboard_read() }
+                            if text is .Some(t) { let _ = remember_clip(mut s.clips, t) }
+                        }
+                    }
+                }
+                .Quit => r.request_quit()
+            }
+        }
+        if !(s.page is .Files) { finder.stop() }
+        else if finder.poll() {
+            s.files = file_items(finder.out.to_str() catch { std.Malformed { .. } => "" }, home)
+            finder.stop()
+            s.refresh()
+            r.invalidate_all()
+        }
+    }
+    0
+}
